@@ -167,7 +167,7 @@ def de_tokenized_by_CJK_char(line: str, do_lower_case=False) -> str:
     sent_placeholder_pattern = re.compile(r"(<sent_(\d+)>)")
     for i in range(len(words)):
         all_matches = sent_placeholder_pattern.findall(words[i])
-        if len(all_matches) > 1:
+        if all_matches:
             # restore the english word
             for h,j in all_matches:
                 placeholder_index = int(j)
