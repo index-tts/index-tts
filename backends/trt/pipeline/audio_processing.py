@@ -1,7 +1,6 @@
 """Audio preprocessing utilities for the standalone TRT pipeline."""
 
 import librosa
-import numpy as np
 import torch
 import torchaudio
 from librosa.filters import mel as librosa_mel_fn
@@ -24,11 +23,13 @@ def mel_spectrogram(
     """Compute log-mel spectrogram. Matches indextts/s2mel/modules/audio.py exactly."""
     global _mel_basis, _hann_window
 
-    key = f"{sampling_rate}_{fmax}_{y.device}"
+    key = f"{sampling_rate}_{n_fft}_{num_mels}_{fmin}_{fmax}_{y.device}"
+    window_key = f"{win_size}_{y.device}"
     if key not in _mel_basis:
         mel = librosa_mel_fn(sr=sampling_rate, n_fft=n_fft, n_mels=num_mels, fmin=fmin, fmax=fmax)
         _mel_basis[key] = torch.from_numpy(mel).float().to(y.device)
-        _hann_window[f"{sampling_rate}_{y.device}"] = torch.hann_window(win_size).to(y.device)
+    if window_key not in _hann_window:
+        _hann_window[window_key] = torch.hann_window(win_size).to(y.device)
 
     y = torch.nn.functional.pad(
         y.unsqueeze(1),
@@ -41,7 +42,7 @@ def mel_spectrogram(
         torch.stft(
             y, n_fft,
             hop_length=hop_size, win_length=win_size,
-            window=_hann_window[f"{sampling_rate}_{y.device}"],
+            window=_hann_window[window_key],
             center=center, pad_mode="reflect",
             normalized=False, onesided=True, return_complex=True,
         )
