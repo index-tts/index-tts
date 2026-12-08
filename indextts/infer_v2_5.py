@@ -20,7 +20,7 @@ from omegaconf import OmegaConf
 from indextts.codec.models import EnhancedCodec
 from indextts.gpt.model_v2 import UnifiedVoice
 from indextts.utils.checkpoint import load_checkpoint
-from indextts.utils.common import fade_out_tail, save_pcm_wav
+from indextts.utils.common import MIN_SPLIT_CHARS, fade_out_tail, save_pcm_wav, split_text_in_half
 from indextts.utils.front import TextNormalizer
 from indextts.utils.tokenizer import get_tokenizer, lang_to_token
 from indextts.utils.ja_g2p import JapaneseG2PProcessor
@@ -787,6 +787,23 @@ class IndexTTS2:
                     )
 
                 gpt_gen_time += time.perf_counter() - m_start_time
+                # A segment that never emitted the stop token ran into max_mel_tokens and
+                # would come out truncated: split its text in half and regenerate both halves.
+                hit_limit = bool((codes[:, -1] != self.stop_mel_token).any())
+                if hit_limit and len(segments[seg_idx]) >= MIN_SPLIT_CHARS:
+                    first, second = split_text_in_half(segments[seg_idx])
+                    if first.strip() and second.strip():
+                        print(f">> segment {seg_idx + 1} exceeded max_mel_tokens ({max_mel_tokens}) "
+                              f"with {text_tokens.shape[1]} text tokens; splitting in two and retrying")
+                        new_tokens = []
+                        for part in (first, second):
+                            toks = self.tokenizer.encode(lang_prefix + part, allowed_special='all')
+                            toks = torch.IntTensor(toks).unsqueeze(0).to(self.device)
+                            new_tokens.append(F.pad(toks, (0, 1), value=1))
+                        segments[seg_idx + 1:seg_idx + 1] = [first, second]
+                        segment_tokens[seg_idx + 1:seg_idx + 1] = new_tokens
+                        segments_count = len(segment_tokens)
+                        continue
                 if not has_warned and (codes[:, -1] != self.stop_mel_token).any():
                     warnings.warn(
                         f"WARN: generation stopped due to exceeding `max_mel_tokens` ({max_mel_tokens}). "

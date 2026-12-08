@@ -215,3 +215,41 @@ def safe_log(x: torch.Tensor, clip_val: float = 1e-7) -> torch.Tensor:
         Tensor: Element-wise logarithm of the input tensor with clipping applied.
     """
     return torch.log(torch.clip(x, min=clip_val))
+
+
+# When a segment runs into max_mel_tokens its text is split in two and retried,
+# down to these sizes (below them it is kept, truncated, with a warning).
+MIN_SPLIT_TOKENS = 8   # IndexTTS-2: segments are token lists
+MIN_SPLIT_CHARS = 16   # IndexTTS-2.5: segments are strings
+_SPLIT_PUNCT = set(",.;:!?，。；：！？、…")
+
+
+def split_tokens_in_half(tokens):
+    """Split a token list into two parts, preferring a punctuation boundary near the middle."""
+    n = len(tokens)
+    mid = n // 2
+    best = None
+    # search outward from the middle, staying away from the very ends
+    for offset in range(0, mid - 1):
+        for i in (mid + offset, mid - offset):
+            if 2 <= i < n - 2 and tokens[i].replace("▁", "").strip() in _SPLIT_PUNCT:
+                best = i + 1  # keep punctuation with the first half
+                break
+        if best is not None:
+            break
+    if best is None:
+        best = mid
+    return tokens[:best], tokens[best:]
+
+
+def split_text_in_half(text):
+    """Splits a segment's text near its middle, preferring punctuation, then a
+    space, so each half stays a natural phrase."""
+    n = len(text)
+    mid = n // 2
+    for allowed in (_SPLIT_PUNCT, {" "}):
+        for offset in range(0, mid - 2):
+            for i in (mid + offset, mid - offset):
+                if 2 <= i < n - 2 and text[i] in allowed:
+                    return text[:i + 1].strip(), text[i + 1:].strip()
+    return text[:mid], text[mid:]
