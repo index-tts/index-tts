@@ -19,7 +19,7 @@ from omegaconf import OmegaConf
 from indextts.gpt.model_v2 import UnifiedVoice
 from indextts.codec.maskgct_codec import build_semantic_codec
 from indextts.utils.checkpoint import load_checkpoint
-from indextts.utils.common import fade_out_tail, save_pcm_wav
+from indextts.utils.common import MIN_SPLIT_TOKENS, fade_out_tail, save_pcm_wav, split_tokens_in_half
 from indextts.utils.front import TextNormalizer, TextTokenizer
 
 from indextts.s2mel.modules.commons import load_checkpoint2, MyModel
@@ -600,7 +600,16 @@ class IndexTTS2:
                     )
 
                 gpt_gen_time += time.perf_counter() - m_start_time
-                if not has_warned and (codes[:, -1] != self.stop_mel_token).any():
+                hit_limit = bool((codes[:, -1] != self.stop_mel_token).any())
+                if hit_limit and len(sent) >= MIN_SPLIT_TOKENS:
+                    # Segment ran out of mel tokens: split its text in two and regenerate both halves.
+                    first, second = split_tokens_in_half(sent)
+                    print(f">> segment {seg_idx + 1} exceeded max_mel_tokens ({max_mel_tokens}) "
+                          f"with {len(sent)} text tokens; splitting into {len(first)} + {len(second)} and retrying")
+                    segments[seg_idx + 1:seg_idx + 1] = [first, second]
+                    segments_count = len(segments)
+                    continue
+                if not has_warned and hit_limit:
                     warnings.warn(
                         f"WARN: generation stopped due to exceeding `max_mel_tokens` ({max_mel_tokens}). "
                         f"Input text tokens: {text_tokens.shape[1]}. "
