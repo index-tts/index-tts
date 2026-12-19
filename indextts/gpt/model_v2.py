@@ -594,13 +594,14 @@ class UnifiedVoice(nn.Module):
 
 
     def forward(self, speech_conditioning_latent, text_inputs, text_lengths, mel_codes, mel_codes_lengths, emo_speech_conditioning_latent,
-                cond_mel_lengths=None, emo_cond_mel_lengths=None, emo_vec=None, use_speed=None, do_spk_cond=False):
+                cond_mel_lengths=None, emo_cond_mel_lengths=None, emo_vec=None, use_speed=None, do_spk_cond=False, langs=None):
         """
         Forward pass that uses both text and voice in either text conditioning mode or voice conditioning mode
 
         speech_conditioning_input: MEL float tensor, (b,1024)
         text_inputs: long tensor, (b,t)
         text_lengths: long tensor, (b,)
+        langs: optional language IDs, (batch,), for campplus conditioning as in prepare_gpt_inputs.
         mel_inputs:  long tensor, (b,m)
         wav_lengths: long tensor, (b,)
 
@@ -637,6 +638,8 @@ class UnifiedVoice(nn.Module):
             conds = torch.cat((speech_conditioning_latent + emo_vec.unsqueeze(1), duration_emb_half.unsqueeze(1), duration_emb.unsqueeze(1)), 1)
         text_inputs, text_targets = self.build_aligned_inputs_and_targets(text_inputs, self.start_text_token, self.stop_text_token)
         text_emb = self.text_embedding(text_inputs) + self.text_pos_embedding(text_inputs)
+        if self.spk_cond_mode == "campplus" and langs is not None:
+            text_emb = text_emb + self.lang_embedding(langs.reshape(text_inputs.size(0), 1))
         mel_codes, mel_targets = self.build_aligned_inputs_and_targets(mel_codes, self.start_mel_token, self.stop_mel_token)
 
         mel_emb = self.mel_embedding(mel_codes)
