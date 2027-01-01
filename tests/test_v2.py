@@ -501,3 +501,83 @@ def test_25_infer_with_g2p_annotation(tts_model_25, prompt_wav, tmp_path):
         output_path=str(out),
     )
     assert out.exists() and out.stat().st_size > 1000
+
+
+# -- QwenEmotion text-to-emotion robustness ------------------------------------
+
+_QWEN_EMOTION_KEYS = {
+    "高兴": "happy",
+    "愤怒": "angry",
+    "悲伤": "sad",
+    "恐惧": "afraid",
+    "反感": "disgusted",
+    "低落": "melancholic",
+    "惊讶": "surprised",
+    "自然": "calm",
+}
+
+
+def _qwen_emotion_stub(module_name, monkeypatch):
+    module = _load_qwen_emotion_module(module_name, monkeypatch)
+
+    emo = module.QwenEmotion.__new__(module.QwenEmotion)
+    emo.cn_key_to_en = dict(_QWEN_EMOTION_KEYS)
+    emo.desired_vector_order = list(emo.cn_key_to_en)
+    emo.max_score = 1.2
+    emo.min_score = 0.0
+    emo.melancholic_words = {
+        "低落",
+        "melancholy",
+        "melancholic",
+        "depression",
+        "depressed",
+        "gloomy",
+    }
+    return module, emo
+
+
+@pytest.mark.parametrize("module_name", ["indextts.infer_v2", "indextts.infer_v2_5"])
+def test_qwen_emotion_convert_accepts_english_keys(module_name, monkeypatch):
+    """QwenEmotion sometimes answers with English keys instead of Chinese ones.
+
+    Those replies used to be dropped entirely, which silently degraded every
+    request to the neutral "calm" vector.
+    """
+    _, emo = _qwen_emotion_stub(module_name, monkeypatch)
+
+    emotion_dict = emo.convert({"happy": 0.8})
+    assert emotion_dict["happy"] == 0.8
+    assert emotion_dict["calm"] == 0.0
+
+    assert emo.convert({"sad": 0.9})["sad"] == 0.9
+
+
+@pytest.mark.parametrize("module_name", ["indextts.infer_v2", "indextts.infer_v2_5"])
+def test_qwen_emotion_convert_merges_mixed_keys(module_name, monkeypatch):
+    """Chinese and English spellings of the same emotion must collapse to one."""
+    _, emo = _qwen_emotion_stub(module_name, monkeypatch)
+
+    emotion_dict = emo.convert({"happy": 0.6, "高兴": 0.8})
+    assert emotion_dict["happy"] == 0.8
+
+
+@pytest.mark.parametrize("module_name", ["indextts.infer_v2", "indextts.infer_v2_5"])
+def test_qwen_emotion_matches_any_respects_word_boundaries(module_name, monkeypatch):
+    """ASCII keywords need real word boundaries so "depression" stays precise."""
+    module, emo = _qwen_emotion_stub(module_name, monkeypatch)
+    matches_any = module.QwenEmotion.matches_any
+
+    assert matches_any("feeling of depression", emo.melancholic_words) is True
+    assert matches_any("taking an antidepressant", emo.melancholic_words) is False
+    assert matches_any("他显得很低落", emo.melancholic_words) is True
+
+
+@pytest.mark.parametrize("module_name", ["indextts.infer_v2", "indextts.infer_v2_5"])
+def test_qwen_emotion_strip_code_fence(module_name, monkeypatch):
+    """Fenced JSON must be unwrapped before ``json.loads`` is attempted."""
+    module, _ = _qwen_emotion_stub(module_name, monkeypatch)
+    strip_code_fence = module.QwenEmotion.strip_code_fence
+
+    assert strip_code_fence('```json\n{"高兴": 0.8}\n```') == '{"高兴": 0.8}'
+    assert strip_code_fence('```\n{"高兴": 0.8}\n```') == '{"高兴": 0.8}'
+    assert strip_code_fence('{"高兴": 0.8}') == '{"高兴": 0.8}'

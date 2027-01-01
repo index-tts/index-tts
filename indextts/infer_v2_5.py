@@ -907,7 +907,7 @@ def find_most_similar_cosine(query_vector, matrix):
     return most_similar_index
 
 class QwenEmotion:
-    def __init__(self, model_dir):
+    def __init__(self, model_dir, max_new_tokens=512):
         self.model_dir = model_dir
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_dir)
         self.model = AutoModelForCausalLM.from_pretrained(
@@ -943,41 +943,72 @@ class QwenEmotion:
         }
         self.max_score = 1.2
         self.min_score = 0.0
+        # An emotion classification reply is a short JSON object. Allowing 32k
+        # new tokens meant that a missing EOS turned one classification into
+        # minutes of pointless generation on slow GPUs.
+        self.max_new_tokens = max_new_tokens
 
     def clamp_score(self, value):
+        try:
+            value = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"QwenEmotion returned a non-numeric emotion score {value!r}. "
+                "Please retry the request."
+            ) from exc
         return max(self.min_score, min(self.max_score, value))
 
+    def label_to_cn_key(self, value):
+        """Resolve a Chinese or English emotion label to its canonical Chinese key."""
+        if not isinstance(value, str):
+            return None
+
+        value = value.strip()
+        if value in self.cn_key_to_en:
+            return value
+
+        value_lower = value.lower()
+        for cn_key, en_key in self.cn_key_to_en.items():
+            if value_lower == en_key:
+                return cn_key
+        return None
+
     def normalize_content(self, content):
+        raw = content
         if isinstance(content, dict):
             normalized = dict(content)
         else:
             normalized = {}
 
-        def label_to_cn_key(value):
-            if not isinstance(value, str):
-                return None
+        # QwenEmotion occasionally answers with English keys (``{"happy": 0.8}``)
+        # even though the prompt is Chinese. Canonicalising the keys first keeps
+        # such replies usable; without this remap every value is dropped by
+        # ``convert`` and the request silently falls back to the neutral
+        # "calm" vector, which looks like "emotion control does nothing".
+        canonical = {}
+        for key, value in normalized.items():
+            cn_key = self.label_to_cn_key(key)
+            target = cn_key if cn_key is not None else key
+            if target in canonical:
+                try:
+                    canonical[target] = max(float(canonical[target]), float(value))
+                except (TypeError, ValueError):
+                    canonical[target] = value
+            else:
+                canonical[target] = value
+        normalized = canonical
 
-            value = value.strip()
-            if value in self.cn_key_to_en:
-                return value
-
-            value_lower = value.lower()
-            for cn_key, en_key in self.cn_key_to_en.items():
-                if value_lower == en_key:
-                    return cn_key
-            return None
-
-        detected_key = label_to_cn_key(content) if isinstance(content, str) else None
+        detected_key = self.label_to_cn_key(raw) if isinstance(raw, str) else None
         if detected_key is None:
             for alias in ("emotion", "emotion_label", "label", "情感", "情绪"):
-                detected_key = label_to_cn_key(normalized.get(alias))
+                detected_key = self.label_to_cn_key(normalized.get(alias))
                 if detected_key is not None:
                     break
         if detected_key is not None and all(key not in normalized for key in self.desired_vector_order):
             normalized[detected_key] = 1.0
 
         for cn_key in self.desired_vector_order:
-            detected_key = label_to_cn_key(normalized.get(cn_key))
+            detected_key = self.label_to_cn_key(normalized.get(cn_key))
             if detected_key is not None:
                 normalized[cn_key] = 1.0 if detected_key == cn_key else 0.0
                 if detected_key != cn_key:
@@ -1004,6 +1035,29 @@ class QwenEmotion:
 
         return emotion_dict
 
+    @staticmethod
+    def strip_code_fence(text):
+        """Remove a surrounding Markdown code fence from a model reply."""
+        text = re.sub(r"^\s*```[a-zA-Z0-9_+-]*\s*", "", text)
+        text = re.sub(r"\s*```\s*$", "", text)
+        return text.strip()
+
+    @staticmethod
+    def matches_any(text_lower, words):
+        """Keyword test that respects ASCII word boundaries.
+
+        Plain substring matching made ``"depression"`` fire on
+        ``"antidepressant"``. ASCII keywords therefore need a real boundary;
+        Chinese keywords keep plain containment because Chinese is unsegmented.
+        """
+        for word in words:
+            if word.isascii():
+                if re.search(rf"(?<![a-z]){re.escape(word)}(?![a-z])", text_lower):
+                    return True
+            elif word in text_lower:
+                return True
+        return False
+
     def inference(self, text_input):
         start = time.time()
         messages = [
@@ -1021,40 +1075,36 @@ class QwenEmotion:
         # conduct text completion
         generated_ids = self.model.generate(
             **model_inputs,
-            max_new_tokens=32768,
+            max_new_tokens=self.max_new_tokens,
             pad_token_id=self.tokenizer.eos_token_id
         )
         output_ids = generated_ids[0][len(model_inputs.input_ids[0]):].tolist()
 
-        # parsing thinking content
-        try:
-            # rindex finding 151668 (</think>)
-            index = len(output_ids) - output_ids[::-1].index(151668)
-        except ValueError:
-            index = 0
-
-        content = self.tokenizer.decode(output_ids[index:], skip_special_tokens=True)
+        # ``enable_thinking=False`` above means no thinking block is emitted, so
+        # the reply is decoded from the very first generated token. The old code
+        # still looked for a hard-coded end-of-thinking token id, which no longer
+        # exists in the output and was pure dead weight.
+        content = self.tokenizer.decode(output_ids, skip_special_tokens=True)
+        content = self.strip_code_fence(content)
 
         # decode the JSON emotion detections as a dictionary
         try:
             content = json.loads(content)
         except json.decoder.JSONDecodeError:
             # invalid JSON; fallback to manual string parsing
-            # print(">> parsing QwenEmotion response", content)
             content = {
                 m.group(1): float(m.group(2))
                 for m in re.finditer(r'([^\s":.,]+?)"?\s*:\s*([\d.]+)', content)
             }
-            # print(">> dict result", content)
+        if not isinstance(content, dict):
+            content = {}
 
         # workaround for QwenEmotion's inability to distinguish "悲伤" (sad) vs "低落" (melancholic).
         # if we detect any of the IndexTTS "melancholic" words, we swap those vectors
         # to encode the "sad" emotion as "melancholic" (instead of sadness).
         text_input_lower = text_input.lower()
-        if any(word in text_input_lower for word in self.melancholic_words):
-            # print(">> before vec swap", content)
+        if self.matches_any(text_input_lower, self.melancholic_words):
             content["悲伤"], content["低落"] = content.get("低落", 0.0), content.get("悲伤", 0.0)
-            # print(">>  after vec swap", content)
 
         return self.convert(content)
 
